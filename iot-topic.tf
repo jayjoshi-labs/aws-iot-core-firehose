@@ -2,11 +2,11 @@ resource "aws_iot_topic_rule" "rule" {
   name        = "iot_kinesis_s3_alltopics"
   description = "Route all MQTT topic messages to Kinesis Firehose for S3 storage"
   enabled     = true
-  sql         = "SELECT * FROM '$aws/rules/#'"
+  sql         = "SELECT * FROM '#'"
   sql_version = "2016-03-23"
 
   firehose {
-    delivery_stream_name = "mqtt-kinesis-firehose-stream-s3"
+    delivery_stream_name = aws_kinesis_firehose_delivery_stream.alltopics_stream.name
     role_arn             = aws_iam_role.iot.arn
     separator            = "\n"
   }
