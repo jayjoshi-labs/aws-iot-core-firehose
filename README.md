@@ -5,9 +5,9 @@ Terraform configuration for routing AWS IoT Core MQTT messages to Amazon Kinesis
 ## Overview
 
 This repository contains Terraform code to:
-- Create an AWS IoT Topic Rule that captures all MQTT messages
-- Configure an IAM role for the IoT service to access Kinesis Firehose
-- Set up the necessary permissions with least-privilege access
+- Create an AWS IoT Topic Rule that captures MQTT messages on all non-reserved topics
+- Create the Kinesis Data Firehose delivery stream and its S3 bucket
+- Configure IAM roles that let IoT write to Firehose and Firehose write to S3
 
 ## Architecture
 
@@ -16,33 +16,35 @@ The solution implements the following data flow:
 ```mermaid
 graph LR
     A["📡 AWS IoT Core<br/>(MQTT)"] -->|MQTT Messages| B["⚙️ Topic Rule<br/>(iot_kinesis_s3_alltopics)"]
-    B -->|SELECT * FROM<br/>$aws/rules/#| C["🔥 Kinesis Data<br/>Firehose<br/>(Delivery Stream)"]
-    C -->|Batch & Compress| D["💾 Amazon S3<br/>(Data Lake)"]
+    B -->|SELECT * FROM '#'| C["🔥 Kinesis Data<br/>Firehose<br/>(Delivery Stream)"]
+    C -->|Batched records| D["💾 Amazon S3<br/>(Data Lake)"]
 
     E["🔐 IAM Role<br/>(iot_topic_firehose_analytics_role)"]
-    E -->|Assumes| B
-    E -->|Permissions| C
+    B -->|Assumes| E
+    E -->|Allows PutRecord| C
+    C -->|Assumes| F["🔐 IAM Role<br/>(iot_firehose_s3_delivery_role)"]
+    F -->|Allows writes| D
 
     style A fill:#FF9900,stroke:#232F3E,stroke-width:2px,color:#fff
     style B fill:#FF9900,stroke:#232F3E,stroke-width:2px,color:#fff
     style C fill:#FF9900,stroke:#232F3E,stroke-width:2px,color:#fff
     style D fill:#FF9900,stroke:#232F3E,stroke-width:2px,color:#fff
     style E fill:#146EB4,stroke:#232F3E,stroke-width:2px,color:#fff
+    style F fill:#146EB4,stroke:#232F3E,stroke-width:2px,color:#fff
 ```
 
 ## Prerequisites
 
 - Terraform >= 1.0
 - AWS CLI configured with appropriate credentials
-- An existing Kinesis Data Firehose delivery stream named `mqtt-kinesis-firehose-stream-s3`
-- Appropriate IAM permissions to create IoT rules and IAM roles
+- Appropriate IAM permissions to create IoT rules, IAM roles, Firehose delivery streams and S3 buckets
 
 ## Resources
 
 ### `aws_iot_topic_rule.rule`
-Routes all MQTT messages to Kinesis Firehose with newline separators.
+Routes MQTT messages to Kinesis Firehose with newline separators.
 - **Name**: `iot_kinesis_s3_alltopics`
-- **SQL Filter**: `SELECT * FROM '$aws/rules/#'`
+- **SQL Filter**: `SELECT * FROM '#'`
 - **Output**: Kinesis Firehose stream with newline-delimited records
 
 ### `aws_iam_role.iot`
@@ -56,12 +58,24 @@ Inline policy granting specific Firehose permissions (least-privilege):
 - `firehose:PutRecordBatch` - Write batch records
 - Limited to the specific Firehose delivery stream ARN
 
+### `aws_kinesis_firehose_delivery_stream.alltopics_stream`
+Buffers records and writes them to S3.
+- **Name**: `mqtt-kinesis-firehose-stream-s3`
+
+### `aws_s3_bucket.messages`
+Stores the delivered messages. The name starts with `bucket_prefix` and is shown in the `bucket_name` output.
+
+### `aws_iam_role.firehose`
+Lets Firehose write to that bucket only.
+
 ## Configuration
 
-Before deploying, ensure:
-1. The Kinesis Firehose delivery stream `mqtt-kinesis-firehose-stream-s3` exists
-2. The delivery stream is configured with S3 as the destination
-3. Your AWS credentials are configured in your environment or AWS CLI
+| Variable | Default | Description |
+|---|---|---|
+| `aws_region` | `us-east-1` | Region to deploy into |
+| `bucket_prefix` | `iot-mqtt-messages-` | Start of the S3 bucket name |
+
+If a delivery stream named `mqtt-kinesis-firehose-stream-s3` already exists in that region, `terraform apply` will fail. Import it first (and review the plan), or change the stream name in `firehose.tf`.
 
 ## Deployment
 
@@ -83,16 +97,16 @@ terraform apply
 ## Usage
 
 Once deployed:
-1. Any MQTT messages published to AWS IoT Core will be captured by the topic rule
+1. MQTT messages published to any non-reserved topic are captured by the topic rule (topics starting with `$` are not)
 2. Messages are sent to the Kinesis Firehose stream with newline separators
-3. Firehose will batch and compress records before writing to S3
+3. Firehose batches records before writing them to S3 (compression is not enabled)
 
 ## Security Considerations
 
 - The IAM policy uses least-privilege access (specific Firehose actions only)
-- The SQL filter captures all topics under `$aws/rules/#`
+- The SQL filter `#` captures every non-reserved topic, so all of that traffic is stored and billed
 - Consider modifying the SQL filter to capture only specific topics in production
-- The role is scoped to the specific Firehose delivery stream ARN
+- Each role is scoped to its one target: the delivery stream or the bucket
 
 ## Customization
 
@@ -103,15 +117,12 @@ Edit the `sql` parameter in `aws_iot_topic_rule.rule` to capture specific topics
 sql = "SELECT * FROM 'sensors/temperature/+'"
 ```
 
-### Modify the Output Format
-Update the `separator` parameter to use a different delimiter:
-```hcl
-separator = ","  # For comma-separated values
-```
+### Change the Record Separator
+The `separator` parameter is added after each record. The default newline gives one JSON message per line when devices publish single-line JSON.
 
 ## Troubleshooting
 
-- **Topic Rule Not Working**: Verify the Firehose stream exists and the IAM role has permissions
+- **Topic Rule Not Working**: Verify the message topic matches the SQL filter and the IoT role has permissions
 - **Data Not Appearing in S3**: Check Firehose delivery stream configuration and buffer settings
 - **Terraform Errors**: Ensure AWS credentials have permissions to create IoT and IAM resources
 
